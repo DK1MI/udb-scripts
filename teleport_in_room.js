@@ -1,10 +1,10 @@
-/// <reference path="../udbscript.d.ts" />
+/// <reference path="../../udbscript.d.ts" />
 
 `#version 4`;
 
 `#name Teleport-in room`;
 
-`#description Turns the selected sectors (a room) into a teleport-in room against door fights: the room's monsters move into a pen outside the map and teleport onto a few pads in the room once the player crosses any entrance. Select the room's sectors (Sectors mode) and run. Doom/Boom format only (needs Boom: conveyor 252, pass-use flag). Everything is undoable with Ctrl+Z.`;
+`#description Turns the selected sectors (a room) into a teleport-in room against door fights: the room's monsters move into a pen outside the map and teleport onto a few pads in the room once the player crosses any entrance. Select the room's sectors (Sectors mode) and run. Doom/Boom format only (needs Boom: conveyor 252, line-to-line teleport 267, transfer heights 242, pass-use flag). Everything is undoable with Ctrl+Z.`;
 
 `#scriptoptions
 
@@ -236,7 +236,8 @@ const rows = pads.map((p, i) => {
 	const len = p.mons.reduce((a, t) => a + 2 * MONSTERS[t.type][1] + 16, 0) + 16;
 	return { h: Math.ceil((dmax + 16) / 8) * 8, len: len, pad: p, tag: PADTAG[i] };
 });
-const width = Math.ceil((Math.max(...rows.map(r => r.len)) + 128) / 8) * 8;
+const RMAX = Math.max(...pads.map(p => Math.max(...p.mons.map(t => MONSTERS[t.type][1]))));
+const width = Math.ceil(Math.max(Math.max(...rows.map(r => r.len)) + 128, 8 * RMAX + 64) / 8) * 8;
 const X1 = X0 + width, X2 = X1 + 32;
 const XS = [0, 1, 2, 3, 4, 5].map(j => X2 + 64 * j);
 const Ybot = Ytop - rows.reduce((a, r) => a + r.h, 0);
@@ -267,22 +268,34 @@ rows.forEach((r, i) => {
 	ld.action = 126; ld.tag = r.tag;
 	setFlag(ld, '128', true);
 });
-// return lines between the strips, front side west, to four return spots at the pen's west end
-const centres = rows.map(r => (r.y0 + r.y1) / 2);
+// return lines between the strips: monster-only silent line-to-line teleports (267, front side west,
+// running south). Each has its own exit line with the same tag across the pen near its west end,
+// running north (opposite, so momentum keeps its direction): a monster comes out at the height it
+// went in, so the rows never compete for one return spot. Exits are spaced 2R+8 apart.
 for (let j = 0; j < 4; j++) {
 	const lines = linesOnX(XS[j + 1], Ybot, Ytop);
 	if (lines.length == 0) UDB.die('Return line ' + (j + 1) + ' not found.');
 	lines.forEach(ld => {
 		if (ld.front.sector.index != strips[j].index) ld.flip();
-		ld.action = 126; ld.tag = RET[j];
+		ld.action = 267; ld.tag = RET[j];
 		setFlag(ld, '128', true);
 	});
-	const cx = X0 + 40 + Math.floor(j / centres.length) * 48, cy = Math.round(centres[j % centres.length]);
-	const rs = makeSector(rect(cx - 8, cy - 8, cx + 8, cy + 8), [cx, cy], 0, RET[j]);
-	const t = UDB.Map.createThing([cx, cy], 14);
-	t.angle = 0;
-	['1', '2', '4'].forEach(f => setFlag(t, f, true));
+	const xe = X0 + RMAX + 8 + j * (2 * RMAX + 8);
+	if (!UDB.Map.drawLines([[xe, Ybot + 4], [xe, Ytop - 4]])) UDB.die('Drawing exit line ' + (j + 1) + ' failed.');
+	const ex = findLine([xe, Ybot + 4], [xe, Ytop - 4]);
+	if (ex == null) UDB.die('Exit line ' + (j + 1) + ' not found.');
+	if (ex.start.position.y > ex.end.position.y) ex.flip();      // runs north, front side east
+	ex.action = 0; ex.tag = RET[j];
+	setFlag(ex, '128', true);
 }
+// water control sector (242 transfer heights on the pen tag): a fake water surface 1 unit under the
+// pen ceiling. Boom conveyors carry floating monsters (cacodemons, lost souls) only under water;
+// without it an asleep cacodemon stays in the pen and blocks its whole row.
+const wy = Ybot - 320;
+makeSector(rect(X0 + 128, wy, X0 + 192, wy + 64), [X0 + 160, wy + 32], 127, 0);
+const wl = findLine([X0 + 128, wy + 64], [X0 + 192, wy + 64]);
+if (wl == null) UDB.die('Water control line not found.');
+wl.action = 242; wl.tag = PEN;
 // conveyor control sector: its north edge runs east, special 252 (carry) on the pen tag
 const cy = Ybot - 320;
 makeSector(rect(X0, cy, X0 + 64, cy + 64), [X0 + 32, cy + 32], 0, 0);
