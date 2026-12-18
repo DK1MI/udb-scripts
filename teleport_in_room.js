@@ -4,7 +4,7 @@
 
 `#name Teleport-in room`;
 
-`#description Turns the selected sectors (a room) into a teleport-in room against door fights: the room's monsters move into a pen outside the map and teleport onto a few pads in the room once the player crosses any entrance. Select the room's sectors (Sectors mode) and run. Doom/Boom format only (needs Boom: conveyor 252, line-to-line teleport 267, transfer heights 242, pass-use flag). Everything is undoable with Ctrl+Z.`;
+`#description Turns the selected sectors (a room) into a teleport-in room against door fights: the room's monsters move into a pen outside the map and teleport onto a few pads in the room once the player crosses any entrance. Select the room's sectors (Sectors mode) and run. Doom/Boom format only (needs Boom: conveyor 252, line-to-line teleport 267, pass-use flag). Floating monsters stay in the room. Everything is undoable with Ctrl+Z.`;
 
 `#scriptoptions
 
@@ -48,6 +48,9 @@ const MONSTERS = {
 	16: ['cyberdemon', 40, 110], 7: ['spider mastermind', 128, 100]
 };
 const BOSSES = [16, 7];
+// floating monsters stay in the room: a conveyor only carries things standing on the floor, and
+// making it carry floaters (fake water) also carries teleport fog, which then loops onto the pads
+const FLOATERS = [3005, 3006, 71];
 const FLAT = 'FLAT1';
 
 if (UDB.Map.isHexen || UDB.Map.isUDMF)
@@ -118,7 +121,7 @@ for (const t of things) {
 	if (!(t.flags['1'] || t.flags['2'] || t.flags['4'])) continue;
 	const s = t.getSector();
 	if (s == null || !inRoom.has(s.index)) continue;
-	if (BOSSES.includes(t.type)) { kept.push(t); continue; }
+	if (BOSSES.includes(t.type) || FLOATERS.includes(t.type)) { kept.push(t); continue; }
 	mons.push(t);
 }
 if (mons.length == 0)
@@ -198,7 +201,7 @@ if (pads.length == 0)
 // report
 let report = 'Room: ' + room.length + ' sectors, ' + entries.length + ' entrance lines, ' + mons.length + ' monsters.\n';
 pads.forEach((p, i) => report += 'Pad ' + (i + 1) + ' at (' + p.pos + '): ' + p.mons.length + ' monsters\n');
-if (kept.length) report += kept.length + ' monsters stay in the room (bosses, or no pad spot for their group).\n';
+if (kept.length) report += kept.length + ' monsters stay in the room (bosses, floating monsters, or no pad spot for their group).\n';
 UDB.log(report);
 if (opts.dryrun) {
 	UDB.showMessage(report + '\nDry run: nothing was changed.');
@@ -207,7 +210,8 @@ if (opts.dryrun) {
 
 // ---------------------------------------------------------------------------------------------
 // 4. tags
-const tags = UDB.Map.getMultipleNewTags(1 + pads.length + 4);
+const NRET = 8;                                         // return lines per pen
+const tags = UDB.Map.getMultipleNewTags(1 + pads.length + NRET);
 const PEN = tags[0], PADTAG = tags.slice(1, 1 + pads.length), RET = tags.slice(1 + pads.length);
 
 // 5. pads in the room: small square sectors copying the room sector, own tag, destination thing
@@ -237,9 +241,15 @@ const rows = pads.map((p, i) => {
 	return { h: Math.ceil((dmax + 16) / 8) * 8, len: len, pad: p, tag: PADTAG[i] };
 });
 const RMAX = Math.max(...pads.map(p => Math.max(...p.mons.map(t => MONSTERS[t.type][1]))));
-const width = Math.ceil(Math.max(Math.max(...rows.map(r => r.len)) + 128, 8 * RMAX + 64) / 8) * 8;
+// rows plus an empty entry zone at the west end that holds the return exits (only monsters that
+// just came back ever stand there, so an exit is hardly ever occupied)
+// exits 64 + 2R + 8 apart: a monster that failed an exit because another one just came out there tries
+// the next exit one return strip (64) later, when the other has moved 64 on
+const EXIT_STEP = 64 + 2 * RMAX + 8;
+const ZONE = (NRET - 1) * EXIT_STEP + 2 * RMAX + 32;
+const width = Math.ceil((Math.max(...rows.map(r => r.len)) + 128 + ZONE) / 8) * 8;
 const X1 = X0 + width, X2 = X1 + 32;
-const XS = [0, 1, 2, 3, 4, 5].map(j => X2 + 64 * j);
+const XS = Array.from({ length: 10 }, (_, j) => X2 + 64 * j);   // 9 strips: 8 return lines, then the end
 const Ybot = Ytop - rows.reduce((a, r) => a + r.h, 0);
 
 function makeSector(poly, centre, floor, tag) {
@@ -258,7 +268,7 @@ const barriers = rows.map(r => {
 	r.y0 = y - r.h; r.y1 = y; y -= r.h;
 	return b;
 });
-const strips = [0, 1, 2, 3, 4].map(j => makeSector(rect(XS[j], Ybot, XS[j + 1], Ytop), [XS[j] + 32, (Ytop + Ybot) / 2], 0, PEN));
+const strips = Array.from({ length: 9 }, (_, j) => j).map(j => makeSector(rect(XS[j], Ybot, XS[j + 1], Ytop), [XS[j] + 32, (Ytop + Ybot) / 2], 0, PEN));
 
 // pad teleport lines: the barrier rows' east edges, front side in the barrier (126 = WR monster teleport)
 rows.forEach((r, i) => {
@@ -269,10 +279,13 @@ rows.forEach((r, i) => {
 	setFlag(ld, '128', true);
 });
 // return lines between the strips: monster-only silent line-to-line teleports (267, front side west,
-// running south). Each has its own exit line with the same tag across the pen near its west end,
-// running north (opposite, so momentum keeps its direction): a monster comes out at the height it
-// went in, so the rows never compete for one return spot. Exits are spaced 2R+8 apart.
-for (let j = 0; j < 4; j++) {
+// running south), eight of them. Each has its own exit line with the same tag across the pen's full
+// height in the entry zone at its west end, running north (opposite, so momentum keeps its direction): a monster comes
+// out at the height it went in and keeps its row and pad. A monster only ends at the closed east end
+// if all eight exits are occupied in the same pass. (An overflow loop around the pen was tried and
+// jammed at its turns with crowds; no fake water either, so teleport fog is not carried.)
+const exitStep = EXIT_STEP;
+for (let j = 0; j < NRET; j++) {
 	const lines = linesOnX(XS[j + 1], Ybot, Ytop);
 	if (lines.length == 0) UDB.die('Return line ' + (j + 1) + ' not found.');
 	lines.forEach(ld => {
@@ -280,7 +293,7 @@ for (let j = 0; j < 4; j++) {
 		ld.action = 267; ld.tag = RET[j];
 		setFlag(ld, '128', true);
 	});
-	const xe = X0 + RMAX + 8 + j * (2 * RMAX + 8);
+	const xe = X0 + RMAX + 8 + j * exitStep;
 	if (!UDB.Map.drawLines([[xe, Ybot + 4], [xe, Ytop - 4]])) UDB.die('Drawing exit line ' + (j + 1) + ' failed.');
 	const ex = findLine([xe, Ybot + 4], [xe, Ytop - 4]);
 	if (ex == null) UDB.die('Exit line ' + (j + 1) + ' not found.');
@@ -288,14 +301,6 @@ for (let j = 0; j < 4; j++) {
 	ex.action = 0; ex.tag = RET[j];
 	setFlag(ex, '128', true);
 }
-// water control sector (242 transfer heights on the pen tag): a fake water surface 1 unit under the
-// pen ceiling. Boom conveyors carry floating monsters (cacodemons, lost souls) only under water;
-// without it an asleep cacodemon stays in the pen and blocks its whole row.
-const wy = Ybot - 320;
-makeSector(rect(X0 + 128, wy, X0 + 192, wy + 64), [X0 + 160, wy + 32], 127, 0);
-const wl = findLine([X0 + 128, wy + 64], [X0 + 192, wy + 64]);
-if (wl == null) UDB.die('Water control line not found.');
-wl.action = 242; wl.tag = PEN;
 // conveyor control sector: its north edge runs east, special 252 (carry) on the pen tag
 const cy = Ybot - 320;
 makeSector(rect(X0, cy, X0 + 64, cy + 64), [X0 + 32, cy + 32], 0, 0);
@@ -304,11 +309,25 @@ if (ctl == null) UDB.die('Conveyor control line not found.');
 if (ctl.start.position.x > ctl.end.position.x)
 	UDB.log('WARNING: the conveyor control line runs west; flip the control sector in the editor.');
 ctl.action = 252; ctl.tag = PEN;
+// two more carrier lines inside the control sector: carriers on one tag add up, three times the speed
+// (a single 64-long line moves monsters about 2 units per tic, so late monsters took very long)
+[20, 40].forEach(dy => {
+	const p = [X0 + 2, cy + 64 - dy], q = [X0 + 62, cy + 64 - dy];
+	if (!UDB.Map.drawLines([p, q])) UDB.die('Drawing an extra carrier line failed.');
+	const c = findLine(p, q);
+	if (c == null) UDB.die('Extra carrier line not found.');
+	if (c.start.position.x > c.end.position.x) c.flip();       // runs east
+	c.action = 252; c.tag = PEN;
+	setFlag(c, '128', true);
+});
 
 // 7. monsters into the rows (west of the barrier, one row per pad)
 rows.forEach(r => {
 	let x = X1 - 8;
-	r.pad.mons.forEach(t => {
+	// big monsters (mancubus, arachnotron) at the back of their row: in front of smaller ones they
+	// were seen to stop the whole row behind them
+	const order = r.pad.mons.slice().sort((a, b) => (MONSTERS[a.type][1] >= 48) - (MONSTERS[b.type][1] >= 48) || MONSTERS[a.type][1] - MONSTERS[b.type][1]);
+	order.forEach(t => {
 		const rad = MONSTERS[t.type][1];
 		x -= rad;
 		t.position = [x, Math.round((r.y0 + r.y1) / 2)];
